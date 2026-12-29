@@ -222,26 +222,61 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val existingNames = targetDir.listFiles().mapNotNull { it.name }.toHashSet()
+        // 一次性读取目标目录的「文件名 -> 大小」到内存，零额外 IO 开销
+        val existingMap = HashMap<String, DocumentFile>()
+        val existingSizeMap = HashMap<String, Long>()
+        for (item in targetDir.listFiles()) {
+            val itemName = item.name ?: continue
+            if (item.isFile) {
+                existingMap[itemName] = item
+                existingSizeMap[itemName] = item.length()
+            }
+        }
+
         var copiedCount = 0
         var skippedCount = 0
 
         matchedFiles.forEachIndexed { index, docFile ->
             val name = docFile.name ?: return@forEachIndexed
-            if (name in existingNames) {
+            val sourceSize = docFile.length()
+
+            // 文件名 + 文件大小双重判重
+            val existingSize = existingSizeMap[name]
+            if (existingSize != null && existingSize == sourceSize && sourceSize > 0L) {
                 skippedCount++
             } else {
+                val tmpName = "$name.tmp"
                 try {
-                    val mime = docFile.type ?: "application/octet-stream"
-                    val outDoc = targetDir.createFile(mime, name)
-                    if (outDoc != null) {
+                    // 清理可能残留的旧 .tmp 文件
+                    existingMap[tmpName]?.delete()
+
+                    // 如果目标处已有同名但大小不对的残缺文件，先删除
+                    existingMap[name]?.delete()
+
+                    // 1. 先写入 .tmp 临时文件
+                    val tmpDoc = targetDir.createFile("application/octet-stream", tmpName)
+                    if (tmpDoc != null) {
+                        var copyOk = false
                         contentResolver.openInputStream(docFile.uri)?.use { input ->
-                            contentResolver.openOutputStream(outDoc.uri)?.use { output ->
+                            contentResolver.openOutputStream(tmpDoc.uri)?.use { output ->
                                 input.copyTo(output)
+                                output.flush()
+                                copyOk = true
                             }
                         }
-                        existingNames.add(name)
-                        copiedCount++
+
+                        // 2. 写完且大小一致后，原子重命名为正式文件名
+                        if (copyOk && tmpDoc.length() == sourceSize) {
+                            val renamed = tmpDoc.renameTo(name)
+                            if (renamed) {
+                                existingSizeMap[name] = sourceSize
+                                existingMap[name] = tmpDoc
+                                copiedCount++
+                            }
+                        } else {
+                            // 写入不完整则删掉临时文件
+                            tmpDoc.delete()
+                        }
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
@@ -267,24 +302,55 @@ class MainActivity : AppCompatActivity() {
         )
         if (!destDir.exists()) destDir.mkdirs()
 
+        // 一次性读取目标目录的「文件名 -> 大小」到内存
+        val existingSizeMap = HashMap<String, Long>()
+        destDir.listFiles()?.forEach { file ->
+            if (file.isFile) {
+                existingSizeMap[file.name] = file.length()
+            }
+        }
+
         var copiedCount = 0
         var skippedCount = 0
         val newPathsForScan = mutableListOf<String>()
 
         matchedFiles.forEachIndexed { index, docFile ->
             val name = docFile.name ?: return@forEachIndexed
-            val outFile = File(destDir, name)
+            val sourceSize = docFile.length()
 
-            if (outFile.exists() && outFile.length() > 0) {
+            // 文件名 + 文件大小双重判重
+            val existingSize = existingSizeMap[name]
+            if (existingSize != null && existingSize == sourceSize && sourceSize > 0L) {
                 skippedCount++
             } else {
+                val outFile = File(destDir, name)
+                val tmpFile = File(destDir, "$name.tmp")
                 try {
+                    if (tmpFile.exists()) tmpFile.delete()
+
+                    var copyOk = false
                     contentResolver.openInputStream(docFile.uri)?.use { input ->
-                        FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                        FileOutputStream(tmpFile).use { output ->
+                            input.copyTo(output)
+                            output.flush()
+                            // 强制将缓冲区数据刷入闪存，防止断电丢数据
+                            output.fd.sync()
+                            copyOk = true
+                        }
                     }
-                    copiedCount++
-                    newPathsForScan.add(outFile.absolutePath)
+
+                    if (copyOk && tmpFile.length() == sourceSize) {
+                        if (outFile.exists()) outFile.delete()
+                        if (tmpFile.renameTo(outFile)) {
+                            existingSizeMap[name] = sourceSize
+                            copiedCount++
+                            newPathsForScan.add(outFile.absolutePath)
+                        }
+                    } else {
+                        if (tmpFile.exists()) tmpFile.delete()
+                    }
                 } catch (e: Exception) {
+                    if (tmpFile.exists()) tmpFile.delete()
                     e.printStackTrace()
                 }
             }
